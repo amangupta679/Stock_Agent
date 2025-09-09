@@ -1,0 +1,20 @@
+CREATE COMPUTE MODULE ShipmentRequest_OMS2WMS_Compute
+	CREATE FUNCTION Main() RETURNS BOOLEAN
+	BEGIN
+		
+		DECLARE inRef REFERENCE TO InputRoot.XMLNSC.OrderRelease;
+		/*Added code for GTM Logging */
+		DECLARE rEnv REFERENCE TO Environment.Variables;
+		CALL RL_GTMLogging.AddLogEvent(NodeLabel, 'Trigger Message recieved Batch Processing Started...', rEnv);
+		
+        --Added code for Meta-data filter
+		DECLARE OrderNo CHARACTER;
+		SET OrderNo = CAST(inRef.Order.(XMLNSC.Attribute)"OrderNo" AS CHARACTER);
+		CALL RL_GTMLogging.CreateMetaData('OrderNo', OrderNo, 'OrderNo', rEnv);
+		
+		-- Copy input message to out queue
+		SET OutputRoot = InputRoot;
+		RETURN TRUE;
+	END;
+
+END MODULE;
