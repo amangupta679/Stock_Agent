@@ -1,0 +1,1586 @@
+PATH com.rl.esb.common.util;
+DECLARE MaxMsgCount EXTERNAL INTEGER 1000;
+
+CREATE COMPUTE MODULE ShipmentRequest_OMS2WMS_ReadAllMessagesLoop
+ CREATE FUNCTION Main()RETURNS BOOLEAN
+BEGIN
+ CREATE FIELD Environment.Variables;
+ DECLARE env REFERENCE TO Environment.Variables;
+ -- DECLARE rEnv REFERENCE TO Environment.Variables;
+ -- CALL RL_GTMLogging.AddLogEvent(NodeLabel, 'Trigger Message recieved Batch Processing Started...', rEnv);
+ SET env.BatchEnd = 'FALSE';
+ SET env.I1Count = 0;
+ SET env.I2Count = 0;
+ SET env.I3Count = 0;
+
+-- Check to know if any messages present in OMS queue
+ SET env.IsData = 'FALSE';
+ SET env.Counter = 0;--Max Uncommitted Msgs Change
+
+-- Checking for the flag for Batch end
+WHILE(env.BatchEnd = 'FALSE')DO
+PROPAGATE TO TERMINAL 'out';
+END WHILE;
+
+RETURN FALSE;
+END;
+
+END MODULE;
+
+DECLARE expiryTime EXTERNAL INTEGER 864000;-- Expiry set to 10 days
+-- ROI - 8544
+--CREATE PROCEDURE hasNoSpecialChar(IN address CHAR)RETURNS BOOLEAN
+--LANGUAGE JAVA EXTERNAL NAME "com.rl.esb.common.util.RegexUtility.hasNoSpecialChar";
+
+-- ESB-825
+--CREATE PROCEDURE TranslateSpecialChars(IN str CHARACTER)RETURNS CHARACTER
+--LANGUAGE JAVA EXTERNAL NAME "com.rl.esb.common.util.ReplaceSpecialChars.translateSpecialChars";
+
+CREATE COMPUTE MODULE ShipmentRequest_OMS2WMS_CMP_ValidateData
+ CREATE FUNCTION Main()RETURNS BOOLEAN
+BEGIN
+-- Copy input message temporarily to log queue
+ SET OutputRoot = InputRoot;
+ SET OutputRoot.MQMD.Expiry = expiryTime;
+PROPAGATE TO TERMINAL 'out';
+
+ DECLARE env REFERENCE TO Environment.Variables;
+ SET env.Counter = env.Counter + 1;--Max Uncommitted Msgs Change
+ DECLARE inRef REFERENCE TO InputRoot.XMLNSC.OrderRelease;
+ DECLARE currenttimest CHARACTER CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd HH:mm:ss.SSSSSS');
+ DECLARE entCode, billToAdr CHARACTER '';
+
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA', 'PFS_US')THEN
+ SET entCode = 'PRL_NA';
+ELSEIF inRef .(XMLNSC.Attribute)EnterpriseCode='RL_US' THEN
+ SET entCode = 'RL_US';
+ELSE
+THROW USER EXCEPTION MESSAGE 2951 VALUES('Missing or invalid value. EnterpriseCode needs to be RL_US or PRL_NA');
+END IF;
+
+FOR ordLineRef AS inRef.OrderLine[] DO
+IF((ordLineRef.(XMLNSC.Attribute)CarrierServiceCode IN('U-1', 'U-1S', 'U-2', 'U-5A', 'U-5B'))AND
+NOT EXISTS(ordLineRef.PersonInfoMarkFor[]))THEN
+THROW USER EXCEPTION MESSAGE 2951 VALUES('PersonInfoMarkFor is missing OMS UPS Release xml');
+ELSEIF((ordLineRef.(XMLNSC.Attribute)CarrierServiceCode NOT IN('USPS_APO', 'USPS_PO', 'U-1', 'U-1S', 'U-2', 'U-A', 'U-B', 'U-AS', 'U-5', 'U-5A', 'U-5B', 'U-C', 'U-E', 'U-5C'))
+AND(LENGTH(ordLineRef.(XMLNSC.Attribute)CarrierServiceCode)> 2))THEN
+THROW USER EXCEPTION MESSAGE 2951 VALUES('CarrierServiceCode expected values are USPS_APO or USPS_PO or with length 2 characters');
+
+END IF;
+END FOR;
+
+IF NOT EXISTS(inRef.Order.Instructions.Instruction[])THEN
+THROW USER EXCEPTION MESSAGE 2951 VALUES('MISSING PACKAGE EXPERIENCE FROM SFCC');
+END IF;
+IF(env.IsData = 'FALSE')THEN
+ CALL BatchControlNum('PickTicket_RLNA2', 'IN/OMS', currenttimest, 'OUT/PKMS', 0, env.PT.BatchControlNum[]);
+ SET env.BatchControlNum = THE(SELECT ITEM R.Result FROM env.PT.BatchControlNum AS R);
+END IF;
+
+ SET OutputRoot.Properties = InputRoot.Properties;
+ CREATE LASTCHILD OF OutputRoot DOMAIN 'DFDL' NAME 'DFDL';
+ DECLARE outRef REFERENCE to OutputRoot.DFDL;
+
+-- Generating I1 header Files
+ SET outRef.I1File.I1Record.PHERSQ= 0;
+ SET outRef.I1File.I1Record.PHPRDT= 0;
+ SET outRef.I1File.I1Record.PHPRTM= 0;
+ SET outRef.I1File.I1Record.PHBCTN= CAST(env.BatchControlNum AS CHARACTER);-- Batch Control number
+-- DIGITAL-11705 had a 2 line of code
+ SET outRef.I1File.I1Record.PHPDCR= CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I1File.I1Record.PHPTCR= CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I1File.I1Record.PHUSER= '';
+ SET outRef.I1File.I1Record.PHPGM= '';
+ SET outRef.I1File.I1Record.PHCO= 'PRL';
+ SET outRef.I1File.I1Record.PHDIV= 'RLM';
+ SET outRef.I1File.I1Record.PHPCTL= CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I1File.I1Record.PHWHSE= 'HPD';
+ SET outRef.I1File.I1Record.PHPKTN= inRef.Order.(XMLNSC.Attribute)OrderNo;
+ SET outRef.I1File.I1Record.PHPKTS= inRef.(XMLNSC.Attribute)ReleaseNo;
+ SET outRef.I1File.I1Record.PHORDN= inRef.Order.(XMLNSC.Attribute)OrderNo;
+ SET outRef.I1File.I1Record.PHORDS= '';
+
+ DECLARE PL CHARACTER;
+ DECLARE GC CHARACTER;
+ DECLARE J INTEGER 1;
+CY : WHILE J <= CARDINALITY(inRef.OrderLine[])DO
+IF UPPER(inRef.OrderLine[J].Extn.(XMLNSC.Attribute)ExtnProductLine)='CYO_DTG' THEN
+ SET PL = 'CY';
+LEAVE CY;
+ELSEIF UPPER(inRef.OrderLine[J].Item.(XMLNSC.Attribute)ProductLine)='GC' THEN
+ SET GC = 'GC';
+END IF;
+ SET J = J + 1;
+END WHILE;
+IF UPPER(PL)='CY' THEN
+ SET outRef.I1File.I1Record.PHOTYP= 'CY';
+ELSEIF UPPER(GC)='GC' THEN
+ SET outRef.I1File.I1Record.PHOTYP= 'PC';
+ELSE
+ SET outRef.I1File.I1Record.PHOTYP= 'RG';
+END IF;
+
+IF STARTSWITH(UPPER(inRef.(XMLNSC.Attribute)CarrierServiceCode), 'U-')AND UPPER(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)Country)='US' THEN --ROI-7678
+ SET outRef.I1File.I1Record.PHSHTO = '';
+ SET outRef.I1File.I1Record.PHSHNM = LEFT(TranslateSpecialChars(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)FirstName)|| ' ' || TranslateSpecialChars(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)LastName), 35);
+ SET outRef.I1File.I1Record.PHSHN2 = '';
+ SET outRef.I1File.I1Record.PHSHA1 = LEFT(TranslateSpecialChars(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)AddressLine1), 35);
+ SET outRef.I1File.I1Record.PHSHA2 = '';
+ SET outRef.I1File.I1Record.PHSHA3 = '';
+ SET outRef.I1File.I1Record.PHSHCT = TranslateSpecialChars(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)City);
+ SET outRef.I1File.I1Record.PHSHST = inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)State;
+ SET outRef.I1File.I1Record.PHSHZP = inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)ZipCode;
+ SET outRef.I1File.I1Record.PHSHCN = UPPER(inRef.OrderLine.PersonInfoMarkFor.(XMLNSC.Attribute)Country);
+ELSE
+ SET outRef.I1File.I1Record.PHSHTO = '';
+ SET outRef.I1File.I1Record.PHSHNM = LEFT(TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)FirstName)|| ' ' || TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)LastName), 35);
+IF inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine4 IS NOT NULL AND inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine4 <> '' THEN
+ SET outRef.I1File.I1Record.PHSHN2 = inRef.OrderLine.(XMLNSC.Attribute)ReceivingNode || '-' || TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine4);--ROI-6164
+ELSE
+ SET outRef.I1File.I1Record.PHSHN2 = '';
+END IF;
+ SET outRef.I1File.I1Record.PHSHA1 = LEFT(TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine1), 35);
+IF inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine2 IS NULL OR inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine2 = '' THEN
+ SET outRef.I1File.I1Record.PHSHA2 = '';
+ELSE
+ SET outRef.I1File.I1Record.PHSHA2 = LEFT(TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine2), 35);
+END IF;
+ SET outRef.I1File.I1Record.PHSHA3 = '';
+ SET outRef.I1File.I1Record.PHSHCT = TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)City);
+ SET outRef.I1File.I1Record.PHSHST = inRef.PersonInfoShipTo.(XMLNSC.Attribute)State;
+ SET outRef.I1File.I1Record.PHSHZP = inRef.PersonInfoShipTo.(XMLNSC.Attribute)ZipCode;
+
+IF UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country)= 'C2' THEN
+ SET outRef.I1File.I1Record.PHSHCN = 'CN';
+ELSE
+ SET outRef.I1File.I1Record.PHSHCN = UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country);
+END IF;
+END IF;
+
+ SET outRef.I1File.I1Record.PHFAXN = '';
+ SET outRef.I1File.I1Record.PHSOTO = '';
+
+-- ROI-8544
+IF(EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)FirstName[]))THEN
+ SET billToAdr = inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)FirstName;
+END IF;
+IF EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)LastName[])THEN
+ SET billToAdr = billToAdr||inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)LastName;
+END IF;
+IF EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)AddressLine1[])THEN
+ SET billToAdr = billToAdr||inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)AddressLine1;
+END IF;
+IF EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)AddressLine2[])THEN
+ SET billToAdr = billToAdr||inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)AddressLine2;
+END IF;
+IF EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)City[])THEN
+ SET billToAdr = billToAdr||inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)City;
+END IF;
+IF EXISTS(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)State[])THEN
+ SET billToAdr = billToAdr||inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)State;
+END IF;
+
+-- ROI-8544
+-- DIGITAL-19596
+ DECLARE payFlg CHARACTER THE(SELECT ITEM UPPER(T.(XMLNSC.Attribute)PaymentType)FROM inRef.Order.PaymentMethods.PaymentMethod[] AS T WHERE(UPPER(T.(XMLNSC.Attribute)PaymentType)<> '' AND
+UPPER(T.(XMLNSC.Attribute)PaymentType)IS NOT NULL AND UPPER(T.(XMLNSC.Attribute)PaymentType)= 'PAYPAL'));
+
+IF EXISTS(inRef.Order.PaymentMethods.PaymentMethod[])AND payFlg = 'PAYPAL' AND UPPER(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)Country)NOT IN('US', 'CA')
+OR(NOT(hasNoSpecialChar(billToAdr)))THEN
+
+ SET outRef.I1File.I1Record.PHSONM = LEFT(TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)FirstName)|| ' ' || TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)LastName), 35);
+ SET outRef.I1File.I1Record.PHSON2 = '';
+ SET outRef.I1File.I1Record.PHSOA1 = LEFT(TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine1), 35);
+ SET outRef.I1File.I1Record.PHSOA2 = '';
+ SET outRef.I1File.I1Record.PHSOA3 = '';
+ SET outRef.I1File.I1Record.PHSOCT = TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)City);
+ SET outRef.I1File.I1Record.PHSOST = inRef.PersonInfoShipTo.(XMLNSC.Attribute)State;
+ SET outRef.I1File.I1Record.PHSOZP = inRef.PersonInfoShipTo.(XMLNSC.Attribute)ZipCode;
+
+IF(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone IS NOT NULL AND TRIM(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone)<> '')THEN
+ SET outRef.I1File.I1Record.PHTELN = inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone;
+ELSE
+ SET outRef.I1File.I1Record.PHTELN = '0000000000';
+END IF;
+
+IF UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country)= 'C2' THEN
+ SET outRef.I1File.I1Record.PHSOCN = 'CN';
+ELSE
+ SET outRef.I1File.I1Record.PHSOCN = UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country);
+END IF;
+ELSE
+ SET outRef.I1File.I1Record.PHSONM = LEFT(TranslateSpecialChars(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)FirstName)|| ' ' || TranslateSpecialChars(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)LastName), 35);
+ SET outRef.I1File.I1Record.PHSON2 = '';
+ SET outRef.I1File.I1Record.PHSOA1 = LEFT(TranslateSpecialChars(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)AddressLine1), 35);
+ SET outRef.I1File.I1Record.PHSOA2 = '';
+ SET outRef.I1File.I1Record.PHSOA3 = '';
+ SET outRef.I1File.I1Record.PHSOCT = LEFT(TranslateSpecialChars(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)City), 35);
+IF(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)State IS NOT NULL AND inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)State <> '')THEN
+ SET outRef.I1File.I1Record.PHSOST = inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)State;
+ELSE
+ SET outRef.I1File.I1Record.PHSOST = 'OO';
+END IF;
+
+ SET outRef.I1File.I1Record.PHSOZP = LEFT(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)ZipCode, 11);
+
+IF(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)MobilePhone IS NOT NULL AND TRIM(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)MobilePhone)<> '')THEN
+ SET outRef.I1File.I1Record.PHTELN = inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)MobilePhone;
+ELSE
+ SET outRef.I1File.I1Record.PHTELN = '0000000000';
+END IF;
+
+IF UPPER(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)Country)= 'C2' THEN
+ SET outRef.I1File.I1Record.PHSOCN = 'CN';
+ELSE
+ SET outRef.I1File.I1Record.PHSOCN = UPPER(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)Country);
+END IF;
+END IF;
+-- DIGITAL-19596
+ SET outRef.I1File.I1Record.PHDCTR = '';
+ SET outRef.I1File.I1Record.PHLWHS = '';
+ SET outRef.I1File.I1Record.PHXWHS = '';
+ SET outRef.I1File.I1Record.PHXTYP = '';
+
+ DECLARE insTxt CHARACTER THE(SELECT ITEM T.(XMLNSC.Attribute)InstructionText FROM inRef.Order.Instructions.Instruction[] AS T WHERE UPPER(T.(XMLNSC.Attribute)InstructionType)= 'PACKCODE');
+ DECLARE insDes CHARACTER THE(SELECT ITEM T.(XMLNSC.Attribute)InstructionText FROM inRef.Order.Instructions.Instruction[] AS T WHERE UPPER(T.(XMLNSC.Attribute)InstructionType)= 'PACKDESC');
+
+IF EXISTS(inRef.Order.Instructions.Instruction[])AND insTxt IS NOT NULL AND insTxt <> '' THEN
+ SET outRef.I1File.I1Record.PHBSDV = insTxt;
+END IF;
+
+ SET outRef.I1File.I1Record.PHARAC = RIGHT(inRef.Order.(XMLNSC.Attribute)BillToID, 10);
+ SET outRef.I1File.I1Record.PHARCD = '';
+ SET outRef.I1File.I1Record.PHCUPO = '';
+ SET outRef.I1File.I1Record.PHCUDP = '';
+ SET outRef.I1File.I1Record.PHVERC = '';
+ SET outRef.I1File.I1Record.PHACHG = 0;
+ SET outRef.I1File.I1Record.PHAPDT = 0;
+ SET outRef.I1File.I1Record.PHAPCR = '';
+ SET outRef.I1File.I1Record.PHSTOR = '';
+ SET outRef.I1File.I1Record.PHSTYP = '';
+ SET outRef.I1File.I1Record.PHADCD = '';
+ SET outRef.I1File.I1Record.PHADDT = 0;
+ SET outRef.I1File.I1Record.PHMRCD = '';
+ SET outRef.I1File.I1Record.PHMRCL = '';
+ SET outRef.I1File.I1Record.PHMRCO = '';
+ SET outRef.I1File.I1Record.PHMRDV = '';
+ SET outRef.I1File.I1Record.PHVDRN = '';
+
+-- ROI-6441
+IF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode IN('U-5A', 'U-2')THEN
+ SET outRef.I1File.I1Record.PHSVIA = 'UAE';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-5B' THEN
+ SET outRef.I1File.I1Record.PHSVIA = 'UAP';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-1' THEN
+ SET outRef.I1File.I1Record.PHSVIA = 'UAN';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-1S' THEN
+ SET outRef.I1File.I1Record.PHSVIA = 'UA1';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-5C' THEN
+ SET outRef.I1File.I1Record.PHSVIA = 'UAP';
+ELSE
+ SET outRef.I1File.I1Record.PHSVIA = '';
+END IF;
+--ROI-6441 had a 1 line code
+
+ SET outRef.I1File.I1Record.PHBVIA = '';
+ SET outRef.I1File.I1Record.PHTPAC = '';
+ SET outRef.I1File.I1Record.PHSLM = '';
+ SET outRef.I1File.I1Record.PHPR = '';
+ SET outRef.I1File.I1Record.PHPRS = '';
+ SET outRef.I1File.I1Record.PHTRTY = '';
+ SET outRef.I1File.I1Record.PHMGTR = '';
+ SET outRef.I1File.I1Record.PHSGRP = '';
+ SET outRef.I1File.I1Record.PHMRKF = '';
+ SET outRef.I1File.I1Record.PHBOFL= '';
+ -- Order create date. IIB to extract the date from the timestamp sent through by OMS
+-- DIGITAL-11705 had a 3 lines of code
+
+ SET outRef.I1File.I1Record.PHORDT = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)OrderDate AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I1File.I1Record.PHPGDT = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I1File.I1Record.PHSTDT = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I1File.I1Record.PHCMDT = 0;
+ SET outRef.I1File.I1Record.PHCNDT = 0;
+ SET outRef.I1File.I1Record.PHASDT = 0;
+ SET outRef.I1File.I1Record.PHSDDT = 0;
+ SET outRef.I1File.I1Record.PHSHTY = '';
+ SET outRef.I1File.I1Record.PHTRM = '';
+ SET outRef.I1File.I1Record.PHTRMD = '';
+ SET outRef.I1File.I1Record.PHTRMP = 0;
+ SET outRef.I1File.I1Record.PHPSTC = '';
+ SET outRef.I1File.I1Record.PHSCTL = '';
+ SET outRef.I1File.I1Record.PHPRCD = '51';
+ SET outRef.I1File.I1Record.PHPCCD = '';
+ SET outRef.I1File.I1Record.PHCUPP = '';
+ SET outRef.I1File.I1Record.PHCLTP = '';
+ SET outRef.I1File.I1Record.PHNLBL = 1;
+
+ SET outRef.I1File.I1Record.PHCCLT = '51';
+
+ SET outRef.I1File.I1Record.PHNCCL = 1;
+ SET outRef.I1File.I1Record.PHWVLT = '';
+ SET outRef.I1File.I1Record.PHNPKS = 0;
+ SET outRef.I1File.I1Record.PHNKST = '';
+ SET outRef.I1File.I1Record.PHPSTF = '00';
+ SET outRef.I1File.I1Record.PHPHLF = 'N';
+ SET outRef.I1File.I1Record.PHINVC = '';
+ SET outRef.I1File.I1Record.PHAIST = '';
+ SET outRef.I1File.I1Record.PHCURT = 'Y';
+ SET outRef.I1File.I1Record.PHRATB = '';
+ SET insTxt = THE(SELECT ITEM T.(XMLNSC.Attribute)InstructionText FROM inRef.Order.Instructions.Instruction[] AS T WHERE UPPER(T.(XMLNSC.Attribute)InstructionText)= '3');
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHROTO = '';
+ELSEIF UPPER(inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode)IN('USPS_APO', 'USPS_PO')AND EXISTS(inRef.Order.Instructions.Instruction[])AND insTxt = '3' THEN
+ SET outRef.I1File.I1Record.PHROTO = 'ECO';
+ELSEIF(inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode)IN('USPS_APO', 'USPS_PO')THEN
+ SET outRef.I1File.I1Record.PHROTO = 'APO/FPO';
+ELSE
+ SET outRef.I1File.I1Record.PHROTO = '';
+END IF;
+
+IF STARTSWITH(UPPER(inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode), 'U-')THEN
+-- ROI-6441
+IF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode IN('U-5A', 'U-2')THEN
+ SET outRef.I1File.I1Record.PHROTP = 'AE';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-5B' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'AP';
+--ESB-1605
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-5C' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'AP';--ESB-1605
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-1' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'AN';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode = 'U-1S' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'A1';
+END IF;
+--ROI-6441
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)ReceivingNode IS NOT NULL OR inRef.OrderLine.(XMLNSC.Attribute)ReceivingNode <> '' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'PU';
+ELSEIF UPPER(inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode)IN('USPS_APO', 'USPS_PO')THEN
+ SET outRef.I1File.I1Record.PHROTP = '';
+ELSEIF EXISTS(inRef.Order.Instructions.Instruction[])AND insTxt = '3' THEN
+CASE inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode
+WHEN '1' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'E1';
+WHEN '1S' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'ES';
+WHEN '2' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'E2';
+WHEN '5' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'E5';
+WHEN '5A' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'E5';
+WHEN '5B' THEN
+ SET outRef.I1File.I1Record.PHROTP = 'EB';
+--ESB-1069
+WHEN '5C' THEN
+ SET outRef.I1File.I1Record.PHROTP = '5C';--ESB-1069
+END CASE;
+
+ELSE
+ SET outRef.I1File.I1Record.PHROTP = inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode;
+END IF;
+
+IF inRef.OrderLine.Item.(XMLNSC.Attribute)ProductLine='GC' THEN
+ SET outRef.I1File.I1Record.PHROT2= 'PC';
+ELSEIF inRef.OrderLine.(XMLNSC.Attribute)ReceivingNode IS NOT NULL OR inRef.OrderLine.(XMLNSC.Attribute)ReceivingNode <> '' THEN
+ SET outRef.I1File.I1Record.PHROT2= 'PU';
+ELSE
+ SET outRef.I1File.I1Record.PHROT2= 'RG';
+END IF;
+ SET outRef.I1File.I1Record.PHRTZP= inRef.PersonInfoShipTo.(XMLNSC.Attribute)ZipCode;
+ SET outRef.I1File.I1Record.PHRSWC= '';
+ SET outRef.I1File.I1Record.PHSUO= '';
+ SET outRef.I1File.I1Record.PHESWT= 0;
+ SET outRef.I1File.I1Record.PHESCT= 0;
+ SET outRef.I1File.I1Record.PHESVL= 0;
+
+-- Sum of line item quantities for all units on the shipment. Sum of all units from corresponding '02' records rule
+ DECLARE iTotalOrderedQty DECIMAL 0;
+FOR iOrderLineSource AS inRef.OrderLine[] DO
+FOR iOrderStatusSource AS iOrderLineSource.OrderStatuses.OrderStatus[] DO
+IF(iOrderStatusSource.(XMLNSC.Attribute)OrderReleaseKey = inRef.(XMLNSC.Attribute)OrderReleaseKey)THEN
+ SET iTotalOrderedQty = CAST(iTotalOrderedQty AS DECIMAL)+ CAST(iOrderStatusSource.(XMLNSC.Attribute)StatusQty AS DECIMAL);
+END IF;
+END FOR;
+END FOR;
+ SET outRef.I1File.I1Record.PHTUTS = iTotalOrderedQty;
+
+ SET outRef.I1File.I1Record.PHTDLU= 0;
+ SET outRef.I1File.I1Record.PHTDLD= 0;
+
+ DECLARE paymethodCount INTEGER CARDINALITY(inRef.Order.PaymentMethods.PaymentMethod[]);
+IF paymethodCount > 1 THEN
+ SET outRef.I1File.I1Record.PHCURR= 'MULTI';
+ELSE
+IF inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)PaymentType = 'PAYPAL' THEN
+ SET outRef.I1File.I1Record.PHCURR = 'PAYPAL';
+ELSEIF inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)PaymentType = 'GIFT_CARD' THEN
+ SET outRef.I1File.I1Record.PHCURR = 'GC';
+ELSEIF inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)PaymentType = 'IG_CHECKOUT' THEN
+ SET outRef.I1File.I1Record.PHCURR = 'IG';
+ELSEIF inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)PaymentType = 'CREDIT_CARD' THEN
+IF(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardType = 'MASTER')THEN
+ SET outRef.I1File.I1Record.PHCURR = 'MC-' || RIGHT(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardNo, 4);
+ELSEIF(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardType = 'DISCOVER')THEN
+ SET outRef.I1File.I1Record.PHCURR = 'DISC-' || RIGHT(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardNo, 4);
+ELSEIF(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardType = 'AMEX')THEN
+ SET outRef.I1File.I1Record.PHCURR = 'AMEX-' || RIGHT(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardNo, 4);
+ELSEIF(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardType = 'VISA')THEN
+ SET outRef.I1File.I1Record.PHCURR = 'VISA-' || RIGHT(inRef.Order.PaymentMethods.PaymentMethod.(XMLNSC.Attribute)CreditCardNo, 4);
+ELSE
+ SET outRef.I1File.I1Record.PHCURR = '';
+END IF;
+ELSE
+ SET outRef.I1File.I1Record.PHCURR = '';
+END IF;
+END IF;
+
+ SET outRef.I1File.I1Record.PHDIDT= 0;
+ SET outRef.I1File.I1Record.PHNHGR= 0;
+ SET outRef.I1File.I1Record.PHROUT= '';
+ SET outRef.I1File.I1Record.PHRTSQ= 0;
+ SET outRef.I1File.I1Record.PHBLTP= '';
+ SET outRef.I1File.I1Record.PHTRLN= '';
+ SET outRef.I1File.I1Record.PHTRTP= '';
+ SET outRef.I1File.I1Record.PHTRSZ= '';
+ SET outRef.I1File.I1Record.PHSHFL= '';
+ SET outRef.I1File.I1Record.PHCODF= '';
+ SET outRef.I1File.I1Record.PHPRVL= 0;
+ SET outRef.I1File.I1Record.PHCALC= '';
+ SET outRef.I1File.I1Record.PHSUPF = COALESCE(inRef.OrderLine.(XMLNSC.Attribute)GiftWrap, 'N');
+ SET outRef.I1File.I1Record.PHCRAM = 0;
+ SET outRef.I1File.I1Record.PHORCH = 0;
+ SET outRef.I1File.I1Record.PHHCHG = COALESCE(CAST(inRef.Order.OverallTotals.(XMLNSC.Attribute)HdrCharges AS DECIMAL)- CAST(inRef.Order.OverallTotals.(XMLNSC.Attribute)HdrDiscount AS DECIMAL), 0);
+ SET outRef.I1File.I1Record.PHINCH = 0;
+ SET outRef.I1File.I1Record.PHTXCH = COALESCE(CAST(inRef.Order.OverallTotals.(XMLNSC.Attribute)GrandTax AS DECIMAL)- CAST(inRef.Order.OverallTotals.(XMLNSC.Attribute)HdrTax AS DECIMAL), 0);
+ SET outRef.I1File.I1Record.PHMSCH = COALESCE(inRef.Order.OverallTotals.(XMLNSC.Attribute)HdrTax, 0);
+ SET outRef.I1File.I1Record.PHPWVL = 0;
+ SET outRef.I1File.I1Record.PHPSAH = 0;
+ SET outRef.I1File.I1Record.PHASNR = '';
+ SET outRef.I1File.I1Record.PHASNM = '';
+ SET outRef.I1File.I1Record.PHS100 = '';
+ SET outRef.I1File.I1Record.PHCDP = '';
+ SET outRef.I1File.I1Record.PHCHFL = '';
+ SET outRef.I1File.I1Record.PHI2O5 = '';
+ SET outRef.I1File.I1Record.PHCFRT = '';
+ SET outRef.I1File.I1Record.PHPGML = '';
+IF UPPER(outRef.I1File.I1Record.PHOTYP)='CY' THEN
+ SET outRef.I1File.I1Record.PHVASS = '1';
+ELSE
+ SET outRef.I1File.I1Record.PHVASS = '';
+END IF;
+ SET outRef.I1File.I1Record.PHCGRY = '';
+ SET outRef.I1File.I1Record.PHCHRT = '';
+ SET outRef.I1File.I1Record.PHMXCW = 0;
+ SET outRef.I1File.I1Record.PHMXCU = 0;
+ SET outRef.I1File.I1Record.PHPSQF = '';
+ SET outRef.I1File.I1Record.PHASLC = '';
+ SET outRef.I1File.I1Record.PHSWHS = '';
+ SET outRef.I1File.I1Record.PHTOWH = '';
+ SET outRef.I1File.I1Record.PHCPKT = '';
+ SET outRef.I1File.I1Record.PHALCI = '';
+ SET outRef.I1File.I1Record.PHALIN = '';
+ SET outRef.I1File.I1Record.PHCAPT = '';
+ SET outRef.I1File.I1Record.PHSHZ1 = '';
+ SET outRef.I1File.I1Record.PHSHZ2 = '';
+ SET outRef.I1File.I1Record.PHSHZ3 = '';
+ SET outRef.I1File.I1Record.PHSHZ4 = '';
+ SET outRef.I1File.I1Record.PHSHZ5 = '';
+ SET outRef.I1File.I1Record.PHSHZ6 = '';
+ SET outRef.I1File.I1Record.PHRSAD = '';
+ SET outRef.I1File.I1Record.PHSVLV = '';
+ SET outRef.I1File.I1Record.PHLBTR = '';
+ SET outRef.I1File.I1Record.PHEDTM = 0;
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHIMPT = 'E';
+ SET outRef.I1File.I1Record.PHINCO = 'DDP';
+ELSE
+ SET outRef.I1File.I1Record.PHIMPT = '';
+ SET outRef.I1File.I1Record.PHINCO = '';
+END IF;
+ SET outRef.I1File.I1Record.PHINNP = '';
+ SET outRef.I1File.I1Record.PHPMTR = '';
+ SET outRef.I1File.I1Record.PHEXSV = '';
+ SET outRef.I1File.I1Record.PHPOLD = '';
+ SET outRef.I1File.I1Record.PHLOPR = '';
+ SET outRef.I1File.I1Record.PHVESL = '';
+ SET outRef.I1File.I1Record.PHPODC = '';
+ SET outRef.I1File.I1Record.PHCNTZ = '';
+ SET outRef.I1File.I1Record.PHVLLC = '';
+ SET outRef.I1File.I1Record.PHECCD = '';
+ SET outRef.I1File.I1Record.PHRLTD = '';
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHDOCO = 'N';
+ELSE
+ SET outRef.I1File.I1Record.PHDOCO = '';
+END IF;
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHGMDS = 'Retail'||' '||'Goods';
+ELSE
+ SET outRef.I1File.I1Record.PHGMDS = '';
+END IF;
+ SET outRef.I1File.I1Record.PHPASQ = '';
+
+-- https://ralphlauren.atlassian.net/browse/ESB-2604 Drop 61 change for BBAPP
+-- DIGITAL-11151
+IF(inRef.(XMLNSC.Attribute)OrderType IN('AOS', 'EMPLOYEE', 'OOBO', 'BBAPP')AND
+(inRef.Order.Extn.(XMLNSC.Attribute)ExtnEmployeeID IS NOT NULL OR inRef.Order.Extn.(XMLNSC.Attribute)ExtnEmployeeID <> ''))THEN
+ SET outRef.I1File.I1Record.PHSC1 = 'EM';
+ELSE
+ SET outRef.I1File.I1Record.PHSC1 = '';
+END IF;
+
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHSC2 = '88';
+ELSE
+ SET outRef.I1File.I1Record.PHSC2 = '51';
+END IF;
+
+ SET outRef.I1File.I1Record.PHSC3 = '';
+ SET outRef.I1File.I1Record.PHSC4 = '';
+IF inRef.OrderLine.(XMLNSC.Attribute)GiftWrap = 'Y' THEN
+ SET outRef.I1File.I1Record.PHSC5 = 'G';
+ELSE
+ SET outRef.I1File.I1Record.PHSC5 = 'NG';
+END IF;
+ SET outRef.I1File.I1Record.PHSC6 = '';
+ SET outRef.I1File.I1Record.PHSC7 = '';
+ SET outRef.I1File.I1Record.PHSC8 = '';
+IF UPPER(inRef.(XMLNSC.Attribute)ExtnMultipleReleaseFlag)= 'Y' THEN
+ SET outRef.I1File.I1Record.PHSC9 = 'Y';
+ELSE
+ SET outRef.I1File.I1Record.PHSC9 = '';
+END IF;
+
+ -- SET outRef.I1File.I1Record.PHSC10 = '';
+-- ESB-1942
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHSC10 = '88';
+ELSEIF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('PFS_US')THEN
+ SET outRef.I1File.I1Record.PHSC10 = '91';
+ELSEIF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('PFS_CA')THEN
+ SET outRef.I1File.I1Record.PHSC10 = '92';
+ELSE
+ SET outRef.I1File.I1Record.PHSC10 = '51';
+END IF;
+ SET outRef.I1File.I1Record.PHCSVA = '';
+ SET outRef.I1File.I1Record.PHCWHS = '';
+ SET outRef.I1File.I1Record.PHCSVL = '';
+ SET outRef.I1File.I1Record.PHCDPC = 0;
+ SET outRef.I1File.I1Record.PHCODP = '';
+ SET outRef.I1File.I1Record.PHGLN = '';
+ SET outRef.I1File.I1Record.PHANB1 = '';
+ SET outRef.I1File.I1Record.PHANB2 = '';
+ SET outRef.I1File.I1Record.PHANB3 = '';
+ SET outRef.I1File.I1Record.PHMIS1 = 'en_US';
+ SET outRef.I1File.I1Record.PHMIS2 = CAST(inRef.Order.Extn.(XMLNSC.Attribute)ExtnLocale AS CHARACTER);
+ SET outRef.I1File.I1Record.PHMIS3 = '';
+ SET outRef.I1File.I1Record.PHMIS4 = '';
+ SET outRef.I1File.I1Record.PHMIS5 = '';
+ SET outRef.I1File.I1Record.PHMIS6 = '';
+ SET outRef.I1File.I1Record.PHMIS7 = CAST(inRef.Order.(XMLNSC.Attribute)OrderNo AS CHARACTER);
+ SET outRef.I1File.I1Record.PHMIS8 = '';
+ SET outRef.I1File.I1Record.PHNUMERIC1 = 0;
+ SET outRef.I1File.I1Record.PHNUMERIC2 = 0;
+ SET outRef.I1File.I1Record.PHNUMERIC3 = 0;
+ SET outRef.I1File.I1Record.PHBKAL = '';
+ SET outRef.I1File.I1Record.PHRCEX = '';
+ SET outRef.I1File.I1Record.PHCREX = '';
+ SET outRef.I1File.I1Record.PHDPDS = '';
+ SET outRef.I1File.I1Record.PHFUNC = '2';
+ SET outRef.I1File.I1Record.PHPFID = 'DEFAULT';
+ SET outRef.I1File.I1Record.PHPOTY = '';
+ SET outRef.I1File.I1Record.PHBBBC = '';
+ SET outRef.I1File.I1Record.PHIORD = '';
+ SET outRef.I1File.I1Record.PHCAS1 = '';
+ SET outRef.I1File.I1Record.PHCAS2 = '';
+ SET outRef.I1File.I1Record.PHCTNT = '';
+ SET outRef.I1File.I1Record.PHVAST = '';
+ SET outRef.I1File.I1Record.PHDOWK = 0;
+ SET outRef.I1File.I1Record.PHSHFT = '';
+ SET outRef.I1File.I1Record.PHSDED = 0;
+ SET outRef.I1File.I1Record.PHHMAT = '';
+ SET outRef.I1File.I1Record.PHOMPF = '';
+ SET outRef.I1File.I1Record.PHTPLS = '';
+ SET outRef.I1File.I1Record.PHOMTP = '';
+ SET outRef.I1File.I1Record.PHMIS9 = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)OrderDate AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I1File.I1Record.PHMS10 = '';
+-- DIGITAL-11705 had a 12 lines of code
+
+--- DIGITAL-13187 CHANGE -- had a 10 lines of code
+ DECLARE ED CHARACTER;
+ DECLARE EDDate DATE;
+ DECLARE P INTEGER 1;
+
+ED : WHILE P <= CARDINALITY(inRef.OrderLine[])DO
+-- ROI-4675
+ DECLARE EdDate CHARACTER THE(SELECT ITEM T.(XMLNSC.Attribute)ExpectedDate FROM inRef.OrderLine[P].OrderDates.OrderDate[] AS T WHERE UPPER(T.(XMLNSC.Attribute)DateTypeId)= 'YCD_FTC_PROMISE_DATE');
+ DECLARE EdType CHARACTER THE(SELECT ITEM T.(XMLNSC.Attribute)DateTypeId FROM inRef.OrderLine[P].OrderDates.OrderDate[] AS T WHERE UPPER(T.(XMLNSC.Attribute)DateTypeId)= 'YCD_FTC_PROMISE_DATE');
+ SET EdType = THE(SELECT ITEM T.(XMLNSC.Attribute)DateTypeId FROM inRef.OrderLine[P].OrderDates.OrderDate[] AS T WHERE UPPER(T.(XMLNSC.Attribute)DateTypeId)= 'YCD_FTC_PROMISE_DATE');
+ SET EdDate = THE(SELECT ITEM T.(XMLNSC.Attribute)ExpectedDate FROM inRef.OrderLine[P].OrderDates.OrderDate[] AS T WHERE UPPER(T.(XMLNSC.Attribute)DateTypeId)= 'YCD_FTC_PROMISE_DATE');
+IF EXISTS(inRef.OrderLine[P].OrderDates.OrderDate[])AND EdType = 'YCD_FTC_PROMISE_DATE' AND EdDate IS NOT NULL AND EdDate <> '' THEN
+-- ROI-4675 had a 1 line of code
+
+ SET ED = EdDate;
+LEAVE ED;
+ELSE
+ SET ED = '';
+END IF;
+ SET P = P + 1;
+END WHILE;
+
+ DECLARE curDate DATE CAST(CURRENT_DATE AS DATE FORMAT 'IU');
+
+IF ED = '' OR ED IS NULL THEN
+ SET EDDate = CAST(CURRENT_DATE AS DATE FORMAT 'IU');
+ELSE
+ SET EDDate = CAST(ED AS DATE FORMAT 'IU');
+END IF;
+
+IF ED IS NOT NULL AND ED <> '' AND EDDate > curDate THEN
+ SET outRef.I1File.I1Record.PHMS11 = CAST(CAST(CAST(ED AS GMTTIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ELSE
+ SET outRef.I1File.I1Record.PHMS11 = '';
+END IF;
+
+ SET outRef.I1File.I1Record.PHMS12 = '';
+ SET outRef.I1File.I1Record.PHMS13 = '';
+ SET outRef.I1File.I1Record.PHMS14 = '';
+ SET outRef.I1File.I1Record.PHMS15 = '';
+ SET outRef.I1File.I1Record.PHMS16 = '';
+ SET outRef.I1File.I1Record.PHNUMERIC4 = 0;
+ SET outRef.I1File.I1Record.PHNUMERIC5 = 0;
+ SET outRef.I1File.I1Record.PHNUMERIC6 = 0;
+ SET outRef.I1File.I1Record.PHORTP = '';
+
+IF inRef.(XMLNSC.Attribute)OrderType IN('AOS')THEN
+ SET outRef.I1File.I1Record.PHAPPT = COALESCE(inRef.Order.Extn.(XMLNSC.Attribute)ExtnAOSStoreNumber, '');
+ELSE
+ SET outRef.I1File.I1Record.PHAPPT = '';
+END IF;
+
+ SET outRef.I1File.I1Record.PHNUMERICD = CARDINALITY(inRef.OrderLine[]);
+ SET outRef.I1File.I1Record.PHDEFG = '';
+ SET outRef.I1File.I1Record.PHDEDT = 0;
+ SET outRef.I1File.I1Record.PHFFOR = '';
+ SET outRef.I1File.I1Record.PHFFAC = '';
+ SET outRef.I1File.I1Record.PHCNAC = '';
+ SET outRef.I1File.I1Record.PHASN = '';
+ SET outRef.I1File.I1Record.PHUNIT = '';
+ SET outRef.I1File.I1Record.PHSDIV = '';
+ SET outRef.I1File.I1Record.PHDUNS = '';
+ SET outRef.I1File.I1Record.PHWTUM= '';
+ SET outRef.I1File.I1Record.PHGNWT= '';
+ SET outRef.I1File.I1Record.PHVLUM= '';
+ SET outRef.I1File.I1Record.PHIVND= '';
+ SET outRef.I1File.I1Record.PHAUC1= '';
+ SET outRef.I1File.I1Record.PHAUC2= '';
+ SET outRef.I1File.I1Record.PHAUC3= '';
+ SET outRef.I1File.I1Record.PHESTR= '';
+ SET outRef.I1File.I1Record.PHCOMM= '';
+ SET outRef.I1File.I1Record.PHINPL= '';
+ SET outRef.I1File.I1Record.PHASTD= '';
+ SET outRef.I1File.I1Record.PHISAT= '';
+ SET outRef.I1File.I1Record.PHISPH= '';
+ SET outRef.I1File.I1Record.PHSNDI= '';
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+ SET outRef.I1File.I1Record.PHSEDC= '3';
+ELSE
+ SET outRef.I1File.I1Record.PHSEDC= '';
+END IF;
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I1' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+
+ SET env.I1Count = CAST(env.I1Count AS INTEGER)+ 1;
+
+ SET OutputRoot.DFDL = NULL;
+
+-- Generating I2 detail Files
+FOR inOrderLineRef AS inRef.OrderLine[] DO
+ SET outRef.I2File.I2Record.PDERSQ = 0;
+ SET outRef.I2File.I2Record.PDBCTN = CAST(env.BatchControlNum AS CHARACTER);
+-- DIGITAL-11705 had a 2 lines of code
+
+ SET outRef.I2File.I2Record.PDDCR = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I2File.I2Record.PDTCR = CAST(CAST(CAST(inRef.(XMLNSC.Attribute)Createts AS TIMESTAMP FORMAT 'IU')AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I2File.I2Record.PDUSER = '';
+ SET outRef.I2File.I2Record.PDPGM = '';
+ SET outRef.I2File.I2Record.PDCO = 'PRL';
+
+ SET outRef.I2File.I2Record.PDDIV = 'RLM';
+ SET outRef.I2File.I2Record.PDPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+
+ SET outRef.I2File.I2Record.PDPKLN = inOrderLineRef.(XMLNSC.Attribute)PrimeLineNo;
+ SET outRef.I2File.I2Record.PDSZPO = 0;
+ SET outRef.I2File.I2Record.PDWHSE = 'HPD';
+ SET outRef.I2File.I2Record.PDWPT = '';
+-- JIRA # DIGITAL-9822 had a 5 lines of code
+
+IF inOrderLineRef.Item.(XMLNSC.Attribute)ProductLine = 'GC' THEN
+ SET outRef.I2File.I2Record.PDSEA = '00';
+ELSE
+ SET outRef.I2File.I2Record.PDSEA = '51';
+END IF;
+
+ SET outRef.I2File.I2Record.PDSYR = inOrderLineRef.ItemDetails.Extn.(XMLNSC.Attribute)ExtnSeasonYear;
+ SET outRef.I2File.I2Record.PDSTYL = inOrderLineRef.ItemDetails.Extn.(XMLNSC.Attribute)ExtnStyle;
+ SET outRef.I2File.I2Record.PDSSFX = '';
+ SET outRef.I2File.I2Record.PDCOLR = '';
+ SET outRef.I2File.I2Record.PDCSFX = '';
+ SET outRef.I2File.I2Record.PDSDIM = '';
+ SET outRef.I2File.I2Record.PDQUAL = '';
+ SET outRef.I2File.I2Record.PDSZCD = '';
+ SET outRef.I2File.I2Record.PDSZDS = '';
+ SET outRef.I2File.I2Record.PDSA1 = '';
+ SET outRef.I2File.I2Record.PDSA2 = '';
+ SET outRef.I2File.I2Record.PDSA3 = '';
+ SET outRef.I2File.I2Record.PDSA4 = '';
+ SET outRef.I2File.I2Record.PDSA5 = '';
+ SET outRef.I2File.I2Record.PDPRST = '';
+ SET outRef.I2File.I2Record.PDBCHN = '';
+ SET outRef.I2File.I2Record.PDCNOR = '';
+ SET outRef.I2File.I2Record.PDBRCD = '';
+ SET outRef.I2File.I2Record.PDAREA = '';
+ SET outRef.I2File.I2Record.PDZONE = '';
+ SET outRef.I2File.I2Record.PDAISL = '';
+ SET outRef.I2File.I2Record.PDBAY = '';
+ SET outRef.I2File.I2Record.PDLEVL = '';
+ SET outRef.I2File.I2Record.PDPOSN = '';
+ SET outRef.I2File.I2Record.PDINVT = 'F';
+ SET outRef.I2File.I2Record.PDPATH = '';
+ SET outRef.I2File.I2Record.PDPLAT = '';
+ SET outRef.I2File.I2Record.PDPDTP = '';
+ SET outRef.I2File.I2Record.PDOGQT = inOrderLineRef.(XMLNSC.Attribute)OriginalOrderedQty;
+ SET outRef.I2File.I2Record.PDOPQT = COALESCE(CAST(THE(SELECT ITEM T.(XMLNSC.Attribute)StatusQty FROM inOrderLineRef.OrderStatuses.OrderStatus[] AS T WHERE T.(XMLNSC.Attribute)OrderReleaseKey = inRef.(XMLNSC.Attribute)OrderReleaseKey)AS DECIMAL), 0);
+ SET outRef.I2File.I2Record.PDPIQT = COALESCE(CAST(THE(SELECT ITEM T.(XMLNSC.Attribute)StatusQty FROM inOrderLineRef.OrderStatuses.OrderStatus[] AS T WHERE T.(XMLNSC.Attribute)OrderReleaseKey = inRef.(XMLNSC.Attribute)OrderReleaseKey)AS DECIMAL), 0);
+ SET outRef.I2File.I2Record.PDBOQT = 0;
+ SET outRef.I2File.I2Record.PDCNQT = 0;
+ SET outRef.I2File.I2Record.PDPMQT = 0;
+ SET outRef.I2File.I2Record.PDBXQT = 1;
+ SET outRef.I2File.I2Record.PDPKQT = 0;
+ SET outRef.I2File.I2Record.PDCSSZ = 0;
+ SET outRef.I2File.I2Record.PDTRQT = 0;
+ SET outRef.I2File.I2Record.PDPTQT = 0;
+ SET outRef.I2File.I2Record.PDUNWT = 0;
+ SET outRef.I2File.I2Record.PDUNVL = 0;
+ SET outRef.I2File.I2Record.PDPKWT = 0;
+ SET outRef.I2File.I2Record.PDPKVL = 0;
+ SET outRef.I2File.I2Record.PDPMWT = 0;
+ SET outRef.I2File.I2Record.PDPMVL = 0;
+
+--- 01/24/2020 ROI-1866
+IF inOrderLineRef.Item.(XMLNSC.Attribute)ItemDesc = '' OR inOrderLineRef.Item.(XMLNSC.Attribute)ItemDesc IS NULL THEN
+ SET outRef.I2File.I2Record.PDSTYD = '';
+ELSE
+IF(NOT(hasNoSpecialChar(inOrderLineRef.Item.(XMLNSC.Attribute)ItemDesc)))THEN
+ SET outRef.I2File.I2Record.PDSTYD = LEFT(TranslateSpecialChars(inOrderLineRef.Item.(XMLNSC.Attribute)ItemShortDesc), 35);
+ELSE
+ SET outRef.I2File.I2Record.PDSTYD = LEFT(TranslateSpecialChars(inOrderLineRef.Item.(XMLNSC.Attribute)ItemDesc), 35);
+END IF;
+END IF;
+ SET outRef.I2File.I2Record.PDCOLD = '';-- 61 PDCOLD Color Description Bytes 1-20 = color description. Bytes 21-35 = size description.
+
+ SET outRef.I2File.I2Record.PDCSKU = '';
+ SET outRef.I2File.I2Record.PDGRUP = '';
+ SET outRef.I2File.I2Record.PDASMN = '';
+ SET outRef.I2File.I2Record.PDNPPK = 0;
+ SET outRef.I2File.I2Record.PDSHDY = 0;
+ SET outRef.I2File.I2Record.PDPPTK = '';
+ SET outRef.I2File.I2Record.PDPTKT = '';
+ SET outRef.I2File.I2Record.PDPLTP = '';
+IF UPPER(insTxt)= '3' THEN
+ SET outRef.I2File.I2Record.PDCRTP = 'ECO';
+ELSEIF inOrderLineRef.Item.(XMLNSC.Attribute)ProductLine = 'GC' THEN
+ SET outRef.I2File.I2Record.PDCRTP = 'PC';
+ELSE
+ SET outRef.I2File.I2Record.PDCRTP = '';
+END IF;
+
+ SET outRef.I2File.I2Record.PDCBRK = '';
+ SET outRef.I2File.I2Record.PDCDIM = 0;
+ SET outRef.I2File.I2Record.PDCDM2 = 0;
+ SET outRef.I2File.I2Record.PDCDM3 = 0;
+ SET outRef.I2File.I2Record.PDCSWT = 0;
+ SET outRef.I2File.I2Record.PDCSVL = 0;
+IF UPPER(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnProductLine)= 'CYO_DTG' THEN
+ SET outRef.I2File.I2Record.PDVASS = '1';
+ELSE
+ SET outRef.I2File.I2Record.PDVASS = '';
+END IF;
+
+ SET outRef.I2File.I2Record.PDVAST = '';
+IF UPPER(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnProductLine)= 'CYO_DTG' THEN
+ SET outRef.I2File.I2Record.PDVASG = '999';
+ELSE
+ SET outRef.I2File.I2Record.PDVASG = '';
+END IF;
+
+ SET outRef.I2File.I2Record.PDCWGT = '';
+ SET outRef.I2File.I2Record.PDUM = '';
+ SET outRef.I2File.I2Record.PDPCBF = '';
+ SET outRef.I2File.I2Record.PDISBN = '';
+ SET outRef.I2File.I2Record.PDPRC = 0;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnVFD IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnVFD <> '')THEN
+ SET outRef.I2File.I2Record.PDRPRC = CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnVFD AS DECIMAL);
+ELSE
+ SET outRef.I2File.I2Record.PDRPRC = COALESCE((CAST(inOrderLineRef.LinePackListPriceInfo.(XMLNSC.Attribute)LineTotal AS DECIMAL)-
+CAST(inOrderLineRef.LinePackListPriceInfo.(XMLNSC.Attribute)Tax AS DECIMAL))/CAST(inOrderLineRef.(XMLNSC.Attribute)OrderedQty AS DECIMAL), 0);-- ESB-2571
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDRPRC = COALESCE((CAST(inOrderLineRef.LinePackListPriceInfo.(XMLNSC.Attribute)LineTotal AS DECIMAL)-
+CAST(inOrderLineRef.LinePackListPriceInfo.(XMLNSC.Attribute)Tax AS DECIMAL))/CAST(inOrderLineRef.(XMLNSC.Attribute)OrderedQty AS DECIMAL), 0);
+END IF;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+ SET outRef.I2File.I2Record.PDDDLR = 0;
+ SET outRef.I2File.I2Record.PDTAXA = COALESCE(inOrderLineRef.LineTaxes.LineTax.(XMLNSC.Attribute)TaxableFlag, 'N');
+ SET outRef.I2File.I2Record.PDTAXP = 0;
+ SET outRef.I2File.I2Record.PDSUPF = COALESCE(inOrderLineRef.(XMLNSC.Attribute)GiftWrap, 'N');
+ SET outRef.I2File.I2Record.PDMGID = '';
+ SET outRef.I2File.I2Record.PDCTAG = '';
+ SET outRef.I2File.I2Record.PDTRCL = '';
+ SET outRef.I2File.I2Record.PDPKCD = '';
+--ESB-2448 CA Duty charges Change Feb24, 2025
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnDutyRate IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnDutyRate <> '')THEN
+ SET outRef.I2File.I2Record.PDPIRT = inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnDutyRate;
+ELSE
+ SET outRef.I2File.I2Record.PDPIRT = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDPIRT = 0;
+END IF;
+--ESB-2448 CA Duty charges Change Feb24, 2025
+
+ SET outRef.I2File.I2Record.PDPKRT = 0;
+ SET outRef.I2File.I2Record.PDOSLN = 0;
+ SET outRef.I2File.I2Record.PDI2PK = '';
+ SET outRef.I2File.I2Record.PDI2CS = '';
+ SET outRef.I2File.I2Record.PDI2TR = '';
+ SET outRef.I2File.I2Record.PDRNBR = 0;
+ SET outRef.I2File.I2Record.PDIATY = '';
+ SET outRef.I2File.I2Record.PDWKTP = '';
+ SET outRef.I2File.I2Record.PDPKZN = '';
+ SET outRef.I2File.I2Record.PDSNFL = '';
+ SET outRef.I2File.I2Record.PDPROF = '';
+ SET outRef.I2File.I2Record.PDS100 = '';
+ SET outRef.I2File.I2Record.PDCHAS = '';
+IF TRIM(inOrderLineRef.(XMLNSC.Attribute)GiftWrap)= 'Y' THEN
+ SET outRef.I2File.I2Record.PDSC1 = 'G';
+ELSE
+ SET outRef.I2File.I2Record.PDSC1 = '';
+END IF;
+
+ SET outRef.I2File.I2Record.PDSC2 = '';
+ DECLARE flagGM BOOLEAN false;
+ DECLARE insRef REFERENCE TO inOrderLineRef.Instructions.Instruction;
+
+X: WHILE LASTMOVE(insRef)DO
+IF(insRef.(XMLNSC.Attribute)InstructionType = 'NOGFTMSG')THEN
+ SET flagGM = true;
+LEAVE X;
+END IF;
+MOVE insRef NEXTSIBLING REPEAT TYPE NAME;
+END WHILE;
+
+-- ROI-6781 had a 1 line of code
+--ESB-884 had a 2 lines of code
+IF flagGM THEN -- ESB-884
+ SET outRef.I2File.I2Record.PDSC3 = '';
+ELSE
+ SET outRef.I2File.I2Record.PDSC3 = 'C';
+END IF;
+
+ SET outRef.I2File.I2Record.PDSC4 = '';
+ SET outRef.I2File.I2Record.PDSC5 = '';
+ SET outRef.I2File.I2Record.PDMIS1 = '';
+ SET outRef.I2File.I2Record.PDMIS2 = '';
+
+-- https://ralphlauren.atlassian.net/browse/ROI-6122
+IF UPPER(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnIsFinalSale)= 'Y' THEN
+ SET outRef.I2File.I2Record.PDMIS3 = 'Y';
+ELSE
+ SET outRef.I2File.I2Record.PDMIS3 = '';
+END IF;
+
+---- https://ralphlauren.atlassian.net/browse/ROI-6122
+ DECLARE taxAdded DECIMAL 0;
+ DECLARE taxRef REFERENCE TO inOrderLineRef.LineTaxes.LineTax;
+
+WHILE LASTMOVE(taxRef)DO
+ SET taxAdded = taxAdded + CAST(taxRef.(XMLNSC.Attribute)Tax AS DECIMAL);
+MOVE taxRef NEXTSIBLING REPEAT TYPE NAME;
+END WHILE;
+
+ SET outRef.I2File.I2Record.PDNUMERIC1 = taxAdded;
+ SET outRef.I2File.I2Record.PDNUMERIC2 = inOrderLineRef.(XMLNSC.Attribute)PrimeLineNo;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnOriginalSellingPrice IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnOriginalSellingPrice <> '')THEN
+ SET outRef.I2File.I2Record.PDNUMERIC3 = CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnOriginalSellingPrice AS DECIMAL);
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC3 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC3 = 0;
+END IF;
+ SET outRef.I2File.I2Record.PDNUMERIC4 = 0;
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnCPU IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnCPU <> '')THEN
+ SET outRef.I2File.I2Record.PDNUMERIC5 = CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnCPU AS DECIMAL);
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC5 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC5 = 0;
+END IF;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+ SET outRef.I2File.I2Record.PDRCEX = '';
+ DECLARE ext1, ext2 CHARACTER '';
+ DECLARE ext3, ext4 INTEGER 0;
+ SET ext1 = inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnColorName;
+ SET ext2 = inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnItemSize;
+ SET ext3 = 20 - LENGTH(ext1);
+ SET ext4 = 15 - LENGTH(ext2);
+IF(ext1 IS NOT NULL)AND(ext2 IS NOT NULL)THEN
+IF LENGTH(ext1)> 20 THEN
+ SET outRef.I2File.I2Record.PDCREX = SUBSTRING(ext1 FROM 1 FOR 20)||ext2|| SPACE(ext4);
+ELSE
+ SET outRef.I2File.I2Record.PDCREX = ext1||SPACE(ext3)||ext2||SPACE(ext4);
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDCREX = '';
+END IF;
+ SET outRef.I2File.I2Record.PDNMFC = '';
+ SET outRef.I2File.I2Record.PDIVSM = '';
+ SET outRef.I2File.I2Record.PDLRTP = '';
+ SET outRef.I2File.I2Record.PDDRTY = '';
+ SET outRef.I2File.I2Record.PDCRHC = '';
+ SET outRef.I2File.I2Record.PDEVCD = '';
+ SET outRef.I2File.I2Record.PDICIT = '';
+ SET outRef.I2File.I2Record.PDICTP = '';
+ SET outRef.I2File.I2Record.PDICBR = '';
+ SET outRef.I2File.I2Record.PDOMPO = '';
+ SET outRef.I2File.I2Record.PDOMTO = '';
+ SET outRef.I2File.I2Record.PDMIS4 = '';
+-----ESB-2448 Changes --------
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnFxRate IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnFxRate <> '')THEN
+ SET outRef.I2File.I2Record.PDMIS5 = CAST(CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnFxRate AS DECIMAL(9, 5))AS CHARACTER);
+ELSE
+ SET outRef.I2File.I2Record.PDMIS5 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDMIS5 = 0;
+END IF;
+-- ESB-2448 Duty charges for ca mapping change March 24, 2025
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnRLShippingCost IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnRLShippingCost <> '')THEN
+ SET outRef.I2File.I2Record.PDMIS6 = CAST(CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnRLShippingCost AS DECIMAL(15, 5))AS CHARACTER);
+ELSE
+ SET outRef.I2File.I2Record.PDMIS6 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDMIS6 = 0;
+END IF;
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnStandardCost IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnStandardCost <> '')THEN
+ SET outRef.I2File.I2Record.PDMIS7 = CAST(CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnStandardCost AS DECIMAL(15, 5))AS CHARACTER);
+ELSE
+ SET outRef.I2File.I2Record.PDMIS7 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDMIS7 = 0;
+END IF;
+-- ESB-2448 Duty charges for ca mapping change March 24, 2025
+ SET outRef.I2File.I2Record.PDMIS8 = '';
+ SET outRef.I2File.I2Record.PDMIS9 = '';
+ SET outRef.I2File.I2Record.PDMS10 = '';
+ SET outRef.I2File.I2Record.PDNUMERIC6 = 0;
+ SET outRef.I2File.I2Record.PDNUMERIC7 = 0;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+IF(inRef.(XMLNSC.Attribute)SellerOrganizationCode)IN('RL_CA')THEN
+IF(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnNoOfLines IS NOT NULL AND
+inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnNoOfLines <> '')THEN
+ SET outRef.I2File.I2Record.PDNUMERIC8 = CAST(inOrderLineRef.Extn.(XMLNSC.Attribute)ExtnNoOfLines AS DECIMAL);
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC8 = 0;
+END IF;
+ELSE
+ SET outRef.I2File.I2Record.PDNUMERIC8 = 0;
+END IF;
+-- ESB-2448 Duty charges for ca mapping change Feb 24, 2025
+ SET outRef.I2File.I2Record.PDCEPC = '';
+ SET outRef.I2File.I2Record.PDPEPC = '';
+ SET outRef.I2File.I2Record.PDGOHF = '';
+ SET outRef.I2File.I2Record.PDALIC = '';
+ SET outRef.I2File.I2Record.PDEIC = '';
+ SET outRef.I2File.I2Record.PDMKNM = '';
+ SET outRef.I2File.I2Record.PDALCM = '';
+ SET outRef.I2File.I2Record.PDEXPC = 0;
+ SET outRef.I2File.I2Record.PDPOLN = 0;
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I2' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+
+ SET env.I2Count = CAST(env.I2Count AS INTEGER)+ 1;
+
+ SET OutputRoot.DFDL = NULL;
+END FOR;
+
+-- Generating I3INPT00 EM instruction Files
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;
+ SET outRef.I3File.I3Record.PIINBR = 1;
+ SET outRef.I3File.I3Record.PIITYP = 'EA';
+ SET outRef.I3File.I3Record.PIICOD = '';
+IF(inRef.PersonInfoShipTo.(XMLNSC.Attribute)EMailID IS NOT NULL AND inRef.PersonInfoShipTo.(XMLNSC.Attribute)EMailID <> '')THEN
+ SET outRef.I3File.I3Record.PIIDES = inRef.PersonInfoShipTo.(XMLNSC.Attribute)EMailID;
+ELSE
+ SET outRef.I3File.I3Record.PIIDES = COALESCE(inRef.Order.PersonInfoBillTo.(XMLNSC.Attribute)EMailID, '');
+END IF;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET OutputRoot.DFDL = NULL;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+
+-- Generating I3 GC instruction Files
+FOR GCRef AS inRef.OrderLine[] DO
+IF GCRef.(XMLNSC.Attribute)GiftFlag = 'Y' THEN
+-- Generating I3 record for each Instruction in Instructions field(GC)
+FOR GcInsRef AS GCRef.Instructions.Instruction[] DO
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionType)= 'GM' THEN
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = GCRef.(XMLNSC.Attribute)PrimeLineNo;
+ SET outRef.I3File.I3Record.PIINBR = CAST(GcInsRef.(XMLNSC.Attribute)SequenceNo AS INTEGER);
+ SET outRef.I3File.I3Record.PIITYP = 'GC';
+ SET outRef.I3File.I3Record.PIICOD = '';
+ SET outRef.I3File.I3Record.PIIDES = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 40);
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+END IF;
+END FOR;
+END IF;
+
+IF GCRef.Extn.(XMLNSC.Attribute)ExtnProductLine = 'CYO_DTG' THEN
+-- Generating I3 record for each Instruction in Instructions field(VA)
+ DECLARE idata CHARACTER;
+ DECLARE idata2 CHARACTER;
+ DECLARE InL INTEGER 0;
+ DECLARE seq INTEGER 0;
+ DECLARE flg INTEGER;
+IF seq1 = 1 THEN
+ELSE
+END IF;
+ SET seq = seq + seq1;
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'BLANK' OR UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= '' THEN
+ELSEIF LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)> 10 THEN
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10);
+ELSE
+ SET InL = 10 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10)||SPACE(InL);
+END IF;
+
+ SET idata = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3;
+
+ELSEIF SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)= 'PL' THEN
+--ROI-550 had a 2 lines of code
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'BLANK' OR UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= '' THEN
+ SET idata3 = 'BLANK'||SPACE(5);
+ELSEIF LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)> 10 THEN
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10);
+ELSE
+ SET InL = 10 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10)||SPACE(InL);
+END IF;
+
+ SET idata = idata || SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3;
+ELSEIF SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)= 'SZ' THEN
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'BLANK' THEN
+ SET idata3 = 'NA'||SPACE(8);
+ELSEIF LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)> 10 THEN
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10);
+ELSE
+ SET InL = 10 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10)||SPACE(InL);
+END IF;
+
+ SET idata = idata || SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3;
+ELSEIF SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)= 'TC' THEN
+-- ROI-550 had a 2 lines of code
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'BLANK' OR UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= '' THEN
+
+ SET idata3 = 'BLANK'||SPACE(5);
+ SET MISC2 = SPACE(15);
+ELSEIF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'DTG' THEN
+ SET InL = 10 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10)||SPACE(InL);
+ELSEIF NOT CONTAINS(GcInsRef.(XMLNSC.Attribute)InstructionText, '/')AND LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)> 10 THEN
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10);
+ SET MISC2 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10);
+
+ELSEIF NOT CONTAINS(GcInsRef.(XMLNSC.Attribute)InstructionText, '/')AND LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)< 10 THEN
+ SET InL = 10 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 10)||SPACE(InL);
+ SET MISC2 = GcInsRef.(XMLNSC.Attribute)InstructionText;
+
+ELSE
+ SET MISC2 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText AFTER '/ ');
+ SET InL = 10 - LENGTH(SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText BEFORE ' /'));
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText BEFORE ' /')||SPACE(InL);
+END IF;
+
+ SET idata = idata||SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3;
+ELSEIF SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)= 'TX' THEN
+IF UPPER(GcInsRef.(XMLNSC.Attribute)InstructionText)= 'BLANK' THEN
+IF MISC1 = 'DTG' THEN
+ SET idata = idata || SPACE(12)||MISC1;
+ELSE
+ SET idata = idata || SPACE(12)||COALESCE(SUBSTRING(MISC2 FROM 1 FOR 15), '');--||COALESCE(SUBSTRING(MISC3 FROM 1 FOR 15), '');
+END IF;
+ SET flg = flg + 1;
+
+ CALL mapI3Record(env, outRef, inRef, GCRef, seq, idata, flg);
+ SET seq1 = 1;
+ELSE
+ SET InL = 25 - LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText);
+IF LENGTH(GcInsRef.(XMLNSC.Attribute)InstructionText)> 25 THEN
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 25);
+ELSE
+ SET idata3 = SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionText FROM 1 FOR 25)||SPACE(InL);
+END IF;
+IF MISC1 = 'DTG' THEN
+ SET idata = idata || SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3||MISC1;
+ELSE
+ SET idata = idata || SUBSTRING(GcInsRef.(XMLNSC.Attribute)InstructionType FROM 1 FOR 2)||idata3||COALESCE(SUBSTRING(MISC2 FROM 1 FOR 15), '');--||COALESCE(SUBSTRING(MISC3 FROM 1 FOR 15), '');
+END IF;
+ SET flg = flg + 1;
+
+ CALL mapI3Record(env, outRef, inRef, GCRef, seq, idata, flg);
+ SET seq1 = 1;
+END IF;
+END IF;
+END FOR;
+END IF;
+END FOR;
+
+-- Generating I3(PI)record in case of an AOS OrderType
+IF inRef.(XMLNSC.Attribute)OrderType IN('AOS')THEN
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = 2;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIITYP = 'PI';
+ SET outRef.I3File.I3Record.PIICOD = 'SM';
+ SET outRef.I3File.I3Record.PIIDES = 'Store:' || COALESCE(CAST(inRef.Order.Extn.(XMLNSC.Attribute)ExtnAOSStoreNumber AS CHARACTER), '')
+|| ' Sales Assoc:' || COALESCE(CAST(inRef.Order.(XMLNSC.Attribute)EnteredBy AS CHARACTER), '')|| COALESCE(CAST(inRef.Order.Extn.(XMLNSC.Attribute)ExtnAOSAssociateName AS CHARACTER), '');-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+END IF;
+
+IF EXISTS(inRef.Order.Instructions.Instruction[])AND UPPER(insTxt)<> 'S' AND UPPER(insDes)<> '' OR UPPER(insDes)IS NOT NULL THEN
+-- Generating I3 record for each Instruction in Instructions field(ECO)
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+IF inRef.(XMLNSC.Attribute)OrderType IN('AOS')THEN
+ SET outRef.I3File.I3Record.PIINBR = 3;
+ELSE
+ SET outRef.I3File.I3Record.PIINBR = 2;
+END IF;
+ SET outRef.I3File.I3Record.PIITYP = '01';
+ SET outRef.I3File.I3Record.PIICOD = '01';
+ SET outRef.I3File.I3Record.PIIDES = insDes;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' ||CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+END IF;
+
+IF STARTSWITH(UPPER(inRef.OrderLine.(XMLNSC.Attribute)CarrierServiceCode), 'U-')THEN
+ DECLARE upCtr INTEGER;
+ DECLARE insUpsTxt CHARACTER THE(SELECT ITEM T.(XMLNSC.Attribute)InstructionText FROM inRef.Order.Instructions.Instruction[] AS T WHERE UPPER(T.(XMLNSC.Attribute)InstructionType)= 'PACKCODE');
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+
+IF insUpsTxt <> 'AOS' AND UPPER(insUpsTxt)<> 'S' THEN
+ SET outRef.I3File.I3Record.PIINBR = 3;-- TODO : PKMS to confirm
+ SET upCtr = 3;
+ELSEIF inRef.(XMLNSC.Attribute)OrderType = 'AOS' AND UPPER(insUpsTxt)= 'S' THEN
+ SET outRef.I3File.I3Record.PIINBR = 3;
+ SET upCtr = 3;
+ELSEIF inRef.(XMLNSC.Attribute)OrderType = 'AOS' AND UPPER(insUpsTxt)<> 'S' THEN
+ SET outRef.I3File.I3Record.PIINBR = 4;
+ SET upCtr = 4;
+ELSEIF inRef.(XMLNSC.Attribute)OrderType <> 'AOS' AND UPPER(insUpsTxt)= 'S' THEN
+ SET outRef.I3File.I3Record.PIINBR = 2;
+ SET upCtr = 2;
+ELSE
+ SET outRef.I3File.I3Record.PIINBR = 4;
+ SET upCtr = 4;
+END IF;
+
+ SET outRef.I3File.I3Record.PIITYP = 'EM';
+ SET outRef.I3File.I3Record.PIICOD = 'J';
+ SET outRef.I3File.I3Record.PIIDES = 'upsaccesspoint@ralphlauren.com';-- https://ralphlauren.atlassian.net/browse/ROI-7259
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr;
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'RC';
+ SET outRef.I3File.I3Record.PIICOD = 'RC';
+ SET outRef.I3File.I3Record.PIIDES = inRef.OrderLine[1].Extn.(XMLNSC.Attribute)ExtnReleaseCode;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ DECLARE upAd1, upAd2, upCty, upSt, upNm, upZc, upCc, upMp CHARACTER;
+ DECLARE upNL, upAd1L, upAd2L, upCtyL, upStL, upZcL, upCcL, upMpL INTEGER 0;
+
+IF LENGTH(upNm)> 35 THEN
+ SET upNm = COALESCE(SUBSTRING(upNm FROM 1 FOR 35), SPACE(35));
+ELSE
+ SET upNL = 35 - LENGTH(upNm);
+ SET upNm = SUBSTRING(upNm FROM 1 FOR 35)||SPACE(upNL);
+
+ SET upAd1 = TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine1);
+IF LENGTH(upAd1)> 35 THEN
+ SET upAd1 = COALESCE(SUBSTRING(upAd1 FROM 1 FOR 35), SPACE(35));
+ SET upAd1L = 35 - LENGTH(upAd1);
+ SET upAd1 = SUBSTRING(upAd1 FROM 1 FOR 35)||SPACE(upAd1L);
+
+ SET upAd2 = TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)AddressLine2);
+ SET upAd2 = COALESCE(SUBSTRING(upAd2 FROM 1 FOR 35), SPACE(35));
+ELSE
+ SET upAd2 = SUBSTRING(upAd2 FROM 1 FOR 35)||SPACE(upAd2L);
+END IF;
+ SET upCty = TranslateSpecialChars(inRef.PersonInfoShipTo.(XMLNSC.Attribute)City);
+IF LENGTH(upCty)> 35 THEN
+ SET upCty = COALESCE(SUBSTRING(upCty FROM 1 FOR 35), SPACE(35));
+ELSE
+ SET upCtyL = 35 - LENGTH(upCty);
+ SET upCty = SUBSTRING(upCty FROM 1 FOR 35)||SPACE(upCtyL);
+END IF;
+
+ SET upSt = inRef.PersonInfoShipTo.(XMLNSC.Attribute)State;
+IF LENGTH(upSt)> 2 THEN
+ SET upSt = COALESCE(SUBSTRING(upSt FROM 1 FOR 2), SPACE(2));
+ELSE
+ SET upStL = 2 - LENGTH(upSt);
+ SET upSt = SUBSTRING(upSt FROM 1 FOR 2)||SPACE(upStL);
+END IF;
+
+ SET upZc = inRef.PersonInfoShipTo.(XMLNSC.Attribute)ZipCode;
+IF LENGTH(upZc)> 10 THEN
+ SET upZc = COALESCE(SUBSTRING(upZc FROM 1 FOR 10), SPACE(10));
+ELSE
+ SET upZcL = 10 - LENGTH(upZc);
+ SET upZc = SUBSTRING(upZc FROM 1 FOR 10)||SPACE(upZcL);
+END IF;
+
+IF UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country)= 'US' THEN
+ SET upCc = '840'||SPACE(7);
+ELSEIF UPPER(inRef.PersonInfoShipTo.(XMLNSC.Attribute)Country)= 'CA' THEN
+ SET upCc = '124'||SPACE(7);
+ELSE
+ SET upCc = SPACE(10);
+END IF;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'HA';
+ SET outRef.I3File.I3Record.PIICOD = 'HA';
+ SET outRef.I3File.I3Record.PIIDES = upNm||SPACE(15)||upAd1;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'HA';
+ SET outRef.I3File.I3Record.PIICOD = 'HA';
+ SET outRef.I3File.I3Record.PIIDES = upAd2||SPACE(50);
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'HA';
+ SET outRef.I3File.I3Record.PIICOD = 'HA';
+ SET outRef.I3File.I3Record.PIIDES = upCty||SPACE(15)||upSt||SPACE(4)||upZc||upCc;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'HA';
+ SET outRef.I3File.I3Record.PIICOD = 'HA';
+ SET outRef.I3File.I3Record.PIIDES = '';
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = 0;-- TODO : PKMS to confirm
+ SET outRef.I3File.I3Record.PIINBR = upCtr + 1;
+ SET outRef.I3File.I3Record.PIITYP = 'HA';
+ SET outRef.I3File.I3Record.PIICOD = 'HA';
+
+IF LENGTH(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone)> 35 THEN
+ SET upMp = COALESCE(SUBSTRING(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone FROM 1 FOR 35), SPACE(35));
+ELSE
+ SET upMpL = 35 - LENGTH(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone);
+ SET upMp = SUBSTRING(inRef.PersonInfoShipTo.(XMLNSC.Attribute)MobilePhone FROM 1 FOR 35)||SPACE(upMpL);
+END IF;
+ SET outRef.I3File.I3Record.PIIDES = upMp;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET upCtr = upCtr + 1;
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+ SET OutputRoot.DFDL = NULL;
+END IF;
+
+ SET env.IsData = 'TRUE';
+
+--Max Uncommitted Msgs Change
+IF env.Counter >= MaxMsgCount THEN
+PROPAGATE TO TERMINAL 'out2';
+END IF;
+
+RETURN FALSE;
+END;
+
+ CREATE PROCEDURE mapI3Record(IN env REFERENCE, IN outRef REFERENCE, IN inRef REFERENCE, IN GCRef REFERENCE, IN seq INTEGER, IN idata CHARACTER, IN flg INTEGER)BEGIN
+ SET outRef.I3File.I3Record.PIERSQ = 0;
+ SET outRef.I3File.I3Record.PIBCTN = CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.I3File.I3Record.PIDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.I3File.I3Record.PITCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.I3File.I3Record.PIUSER = '';
+ SET outRef.I3File.I3Record.PIPCTL = CAST(inRef.Extn.(XMLNSC.Attribute)ExtnPickControlNo AS CHARACTER);
+ SET outRef.I3File.I3Record.PIPKLN = GCRef.(XMLNSC.Attribute)PrimeLineNo;
+ SET outRef.I3File.I3Record.PIINBR = seq;
+ SET outRef.I3File.I3Record.PIITYP = 'VA';
+ DECLARE seqLength INTEGER LENGTH(CAST(flg as CHARACTER));
+IF seqLength = 1 THEN
+ SET outRef.I3File.I3Record.PIICOD = '0' || CAST(flg AS CHARACTER);
+ELSE
+ SET outRef.I3File.I3Record.PIICOD = flg;
+END IF;
+ SET outRef.I3File.I3Record.PIIDES = idata;
+ SET outRef.I3File.I3Record.PIRCEX = '';
+ SET outRef.I3File.I3Record.PICREX = '';
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 1 DELETE NONE;
+ SET env.I3Count = CAST(env.I3Count AS INTEGER)+ 1;
+
+ SET OutputRoot.DFDL = NULL;
+END;
+
+ CREATE PROCEDURE BatchControlNum(IN InterfaceName CHAR, IN InterfaceEndpointIN CHARACTER, IN InterfaceValueIN CHARACTER, IN InterfaceEndpointOUT CHARACTER, IN ReadOnly INTEGER)
+
+END MODULE;
+
+DECLARE PRODBroker EXTERNAL CHARACTER '';
+
+CREATE COMPUTE MODULE ShipmentRequest_OMS2WMS_EndBatch
+ CREATE FUNCTION Main()RETURNS BOOLEAN
+BEGIN
+ DECLARE env REFERENCE TO Environment.Variables;
+ DECLARE rEnv REFERENCE TO Environment.Variables;
+ SET env.BatchEnd = 'TRUE';
+-- Empty trigger with no input data
+IF(env.IsData = 'FALSE')THEN
+RETURN FALSE;
+
+-- Moving I1 file from mqsitransit to output folder
+ SET OutputLocalEnvironment.Destination.File.Name = 'I1'|| CAST(env.BatchControlNum AS CHARACTER);
+
+-- Moving I2 file from mqsitransit to output folder
+ SET OutputLocalEnvironment.Destination.File.Name = 'I2'|| CAST(env.BatchControlNum AS CHARACTER);
+
+-- Moving I3 file from mqsitransit to output folder
+ SET OutputLocalEnvironment.Destination.File.Name = 'I3'|| CAST(env.BatchControlNum AS CHARACTER);
+
+---Batch Control File(XBCTRP00)
+ CREATE LASTCHILD OF OutputRoot DOMAIN 'DFDL' NAME 'DFDL';
+ DECLARE count INTEGER 1;
+WHILE(count < 4)DO
+ SET outRef.XBRADIALFile.XBRecord[count].XBTFTY = 'I00';
+ SET outRef.XBRADIALFile.XBRecord[count].XBPRTY = 0;
+
+-- Library where file is placed
+IF ExecutionGroupLabel= PRODBroker THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBLBNM = 'WM242BAST';
+ELSE
+ SET outRef.XBRADIALFile.XBRecord[count].XBLBNM = 'WMTSTBAST';
+END IF;
+
+IF count = 1 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBDBNM = 'I1' || CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBMBNM = 'I1' || CAST(env.BatchControlNum AS CHARACTER);
+ELSEIF count = 2 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBDBNM = 'I2' || CAST(env.BatchControlNum AS CHARACTER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBMBNM = 'I2' || CAST(env.BatchControlNum AS CHARACTER);
+ELSEIF count = 3 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBDBNM = 'I3' || CAST(env.BatchControlNum AS CHARACTER);--First two bytes followed by batch control number
+ SET outRef.XBRADIALFile.XBRecord[count].XBMBNM = 'I3' || CAST(env.BatchControlNum AS CHARACTER);
+END IF;
+
+ SET outRef.XBRADIALFile.XBRecord[count].XBIFSF = '';
+ SET outRef.XBRADIALFile.XBRecord[count].XBBCTN = CAST(env.BatchControlNum AS CHARACTER);--Batch Control Number
+ SET outRef.XBRADIALFile.XBRecord[count].XBTFMG = '';
+ SET outRef.XBRADIALFile.XBRecord[count].XBBGDT = 0;
+ SET outRef.XBRADIALFile.XBRecord[count].XBBGTI = 0;
+ SET outRef.XBRADIALFile.XBRecord[count].XBEDDT = 0;
+ SET outRef.XBRADIALFile.XBRecord[count].XBEDTI = 0;
+ SET outRef.XBRADIALFile.XBRecord[count].XBSTAT = '10';
+ SET outRef.XBRADIALFile.XBRecord[count].XBSTMS = '';
+ SET outRef.XBRADIALFile.XBRecord[count].XBFTP = '';
+ SET outRef.XBRADIALFile.XBRecord[count].XBFLEN = 0;
+ SET outRef.XBRADIALFile.XBRecord[count].XBRCEX = '';
+IF count = 1 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBCREX = env.I1Count;
+ELSEIF count = 2 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBCREX = env.I2Count;
+ELSEIF count = 3 THEN
+ SET outRef.XBRADIALFile.XBRecord[count].XBCREX = env.I3Count;
+END IF;
+ SET outRef.XBRADIALFile.XBRecord[count].XBPDCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBPTCR = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBPDLM = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'yyyyMMdd')AS INTEGER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBPTLM = CAST(CAST(CURRENT_TIMESTAMP AS CHARACTER FORMAT 'HHmmss')AS INTEGER);
+ SET outRef.XBRADIALFile.XBRecord[count].XBUSER = '';
+ SET count = count+1;
+END WHILE;
+
+ SET OutputLocalEnvironment.Destination.File.Name = 'XB'|| CAST(env.BatchControlNum AS CHARACTER);
+PROPAGATE TO TERMINAL 'out1' DELETE NONE;
+ CALL RL_GTMLogging.AddLogEvent(NodeLabel, 'Message processing completed', rEnv);
+PROPAGATE TO TERMINAL 'out2' DELETE NONE;
+RETURN TRUE;
+
+END;
+END MODULE;
